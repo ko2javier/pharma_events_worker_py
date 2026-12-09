@@ -1,0 +1,8 @@
+# requirements.txt — dependencias del worker
+# Mismas versiones que pharma_back_py donde coinciden (sqlalchemy, asyncpg, pydantic).
+
+aiokafka==0.15.0
+sqlalchemy[asyncio]==2.0.52
+asyncpg==0.32.0
+pydantic==2.13.5
+pydantic-settings==2.15.0

@@ -1,0 +1,63 @@
+# docker-compose.yml — entorno LOCAL de desarrollo del worker
+#
+# Sólo infraestructura: Kafka y Postgres. El worker NO va aquí todavía; se
+# ejecuta en tu PC con `python -m app.worker`, así lo paras, lo relanzas y lo
+# matas a mitad cuando quieras (que es justo lo que hay que probar).
+#
+# Las dos imágenes son las MISMAS versiones que en el VPS:
+#   apache/kafka:3.7.0     <- ko2-kafka    (server-infrastructure/portfolio-backend)
+#   postgres:18.7-alpine   <- ko2-postgres
+# Así lo que funcione aquí funciona allí.
+
+services:
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: worker-kafka
+    ports:
+      - "127.0.0.1:9092:9092"     # sólo localhost: nada de exponerlo a la red de casa
+    environment:
+      # Copiado del compose del VPS, con UNA diferencia (ADVERTISED_LISTENERS, abajo)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      # En el VPS es PLAINTEXT://kafka:9092 porque quien lo lee está en la misma
+      # red Docker. Aquí el worker corre en tu PC, fuera de Docker: si el broker
+      # le contesta "búscame en kafka:9092", tu PC no sabe qué es "kafka".
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3     # pharma.events nace con 3 particiones, como los topics del Hub
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  postgres:
+    image: postgres:18.7-alpine
+    container_name: worker-postgres
+    ports:
+      - "127.0.0.1:5433:5432"     # 5433 en tu PC, por si algún día tienes otro Postgres en el 5432
+    environment:
+      POSTGRES_DB: pharma_events
+      POSTGRES_USER: worker
+      POSTGRES_PASSWORD: worker   # sólo local; en el VPS irá en un .env que no se sube
+    volumes:
+      # Postgres ejecuta lo que haya en esta carpeta SÓLO la primera vez, con el
+      # volumen vacío. Si cambias schema.sql: docker compose down -v && up -d
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - pg_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U worker -d pharma_events"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pg_data:
