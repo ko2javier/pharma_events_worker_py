@@ -26,7 +26,7 @@ Requires Docker. Tested with Python 3.14.
 ```bash
 docker compose up -d --wait          # Kafka on 127.0.0.1:9092, PostgreSQL on 127.0.0.1:5433
 python -m venv .venv
-.venv\Scriptsctivate                       # Linux/macOS: source .venv/bin/activate
+.venv\Scripts\activate                      # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 
 python -m scripts.enviar_eventos carrito     # a 2-line ticket plus its stock changes
