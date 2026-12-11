@@ -1,0 +1,10 @@
+# requirements-dev.txt — dependencias de los tests (el <scope>test</scope> del pom.xml)
+#   pip install -r requirements-dev.txt   (el -r arrastra las de ejecución)
+
+-r requirements.txt
+
+pytest==9.1.1
+pytest-asyncio==1.4.0
+# Las mismas versiones que pharma_back_py. Sin extras: Kafka se levanta con el
+# DockerContainer genérico (ver tests/conftest.py) y Postgres no necesita driver.
+testcontainers==4.15.0

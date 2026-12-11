@@ -1,0 +1,37 @@
+# ci.yml — los tests en cada push y en cada pull request
+#
+# SÓLO tests: este repo todavía no despliega (eso es la fase 4). Cuando
+# despliegue, este job pasará a ser el primero del workflow de despliegue,
+# igual que en pharma_back_py, y si sale rojo no se despliega.
+#
+# Los runners de GitHub (ubuntu) traen Docker, así que Testcontainers levanta
+# aquí el mismo Postgres 18.7 y el mismo Kafka 3.7.0 que en tu PC.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # v5 y v6: las versiones que ya corren en Node 24 (las v4/v5 de pharma
+      # siguen en Node 20, que GitHub está retirando).
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Instalar dependencias
+        run: pip install -r requirements-dev.txt
+
+      - name: Tests (Postgres + Kafka en Testcontainers)
+        run: pytest -q

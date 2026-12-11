@@ -10,8 +10,10 @@ Kafka consumer for the sales and stock events of **KO2Pharma**, the pharmacy man
 |---|---|
 | The worker dies after saving an event but before committing the Kafka offset | Kafka delivers the event again, and it is ignored as a duplicate |
 | The same event arrives twice | Its `event_id` is already in `eventos_procesados`: nothing is written twice |
-| An event that can never be processed (invalid JSON, contract violation, cancelling an unknown sale) | Saved with its error in `eventos_fallidos` (a dead-letter table), and the worker moves on |
-| PostgreSQL is down | The same event is retried with growing waits (1 s, 2 s, 4 s… up to 30 s), never skipped |
+| An event that can never be processed (unreadable bytes, contract violation, a value that does not fit its column, cancelling an unknown sale) | Saved with its error in `eventos_fallidos` (a dead-letter table), and the worker moves on |
+| PostgreSQL is down, or the connection drops mid-transaction | The same event is retried with growing waits (1 s, 2 s, 4 s… up to 30 s), never skipped |
+
+A bad value and a dropped connection reach the worker as the same exception class; the PostgreSQL error code (SQLSTATE class 22/23 versus anything else) is what tells them apart.
 
 How it works:
 

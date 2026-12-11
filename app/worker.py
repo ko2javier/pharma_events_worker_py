@@ -14,12 +14,13 @@ import asyncio
 import json
 import logging
 import os
+import uuid
 
 from aiokafka import AIOKafkaConsumer, ConsumerRecord, TopicPartition
 from aiokafka.errors import CommitFailedError
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.exc import DBAPIError
 
 from app.config import get_settings
 from app.database import Session, engine
@@ -30,24 +31,64 @@ log = logging.getLogger("worker")
 settings = get_settings()
 
 # ── Qué es un fallo PERMANENTE ──────────────────────────────────────────
-# Sólo estos van a la DLQ. Todo lo demás (Postgres caído, red, un bug nuestro)
-# se trata como PASAJERO y se reintenta sin saltar el evento: un evento
-# atascado se ve (el LAG sube, el log grita); uno mandado a la DLQ por error
-# no lo ve nadie. Ante la duda, atascarse.
-FALLOS_PERMANENTES = (
-    UnicodeDecodeError,     # los bytes ni siquiera son texto
-    json.JSONDecodeError,   # texto, pero no JSON
-    ValidationError,        # JSON, pero no cumple el contrato ("cantidad": "tres")
-    IntegrityError,         # choca con una restricción de la base (venta_id repetido)
-    DataError,              # un valor que la columna no admite
-    EventoImposible,        # bien formado, pero no encaja (cancelar una venta desconocida)
-)
+# Sólo los permanentes van a la DLQ. Todo lo demás (Postgres caído, red, un bug
+# nuestro) se trata como PASAJERO y se reintenta sin saltar el evento: un
+# evento atascado se ve (el LAG sube, el log grita); uno mandado a la DLQ por
+# error no lo ve nadie. Ante la duda, atascarse.
+#
+# INCORRECTO (hasta el 11/12): una lista de clases de excepción.
+#     FALLOS_PERMANENTES = (UnicodeDecodeError, json.JSONDecodeError,
+#         ValidationError, IntegrityError, DataError, EventoImposible)
+# Tenía dos agujeros, los dos medidos, y los dos atascaban la partición para
+# siempre (el mensaje malo se reintentaba sin fin y nada de detrás avanzaba):
+#   - Al leer: un mensaje vacío (AttributeError), un JSON anidado 100.000
+#     veces (RecursionError) o un número de 5.000 cifras (ValueError) no
+#     estaban en la lista. Siempre faltará alguno: la lista no cierra nunca.
+#   - En la base: SQLAlchemy con asyncpg NO lanza DataError. Un nombre de 300
+#     letras, un int fuera de rango o un \x00 llegan como DBAPIError a secas,
+#     la MISMA clase que una caída de conexión. Por la clase no se distinguen.
+
+
+class MensajeIlegible(Exception):
+    """Los bytes no llegan a ser un Sobre: vacíos, no son texto, no son JSON o
+    no cumplen el contrato. Leer no toca nada de fuera (ni base ni red), así
+    que el mismo mensaje fallará igual en cada reintento."""
+
+
+def leer(msg: ConsumerRecord) -> Sobre:
+    if msg.value is None:
+        raise MensajeIlegible("mensaje sin contenido (value nulo)")
+    try:
+        return Sobre.model_validate(json.loads(msg.value.decode("utf-8")))
+    except Exception as e:
+        # CUALQUIER excepción, no una lista: si leer falla, falla siempre.
+        raise MensajeIlegible(f"{type(e).__name__}: {e}") from e
+
+
+def es_permanente(e: Exception) -> bool:
+    """True si reintentar no puede arreglarlo (→ DLQ); False si hay que
+    reintentar el mismo mensaje."""
+    if isinstance(e, (MensajeIlegible, ValidationError, EventoImposible)):
+        # ValidationError: el "data" de cada tipo, que se valida en proyecciones.py.
+        return True
+    if isinstance(e, DBAPIError):
+        # La base distingue lo que la clase no distingue: el SQLSTATE, el código
+        # de error estándar de SQL (el mismo en cualquier Postgres). Medido:
+        #   22001 texto demasiado largo   22003 número fuera de rango
+        #   22021 un \x00 en un texto     22000 int que no cabe en la columna
+        #   23505 venta_id repetido       08003 la conexión se cortó
+        # Clase 22 (el valor no cabe) y 23 (choca con una restricción): el dato
+        # es malo. Cualquier otra (08 conexión, 57 Postgres apagándose,
+        # 40 deadlock, 53 disco lleno): pasajero.
+        sqlstate = getattr(e.orig, "sqlstate", None) or ""
+        return sqlstate[:2] in ("22", "23")
+    return False
 
 
 async def procesar(msg: ConsumerRecord) -> None:
-    """Procesa UN mensaje. Si lanza una excepción de FALLOS_PERMANENTES, el
-    mensaje es malo; si lanza cualquier otra, hay que reintentar."""
-    sobre = Sobre.model_validate(json.loads(msg.value.decode("utf-8")))
+    """Procesa UN mensaje. Si lanza una excepción, es_permanente() decide si el
+    mensaje es malo (DLQ) o hay que reintentar."""
+    sobre = leer(msg)
 
     # @Transactional: session.begin() hace COMMIT al salir del bloque sin
     # errores y ROLLBACK si sale por una excepción. Los dos INSERT van dentro.
@@ -80,14 +121,30 @@ async def procesar(msg: ConsumerRecord) -> None:
     log.info("OK %s %s [p%d@%d]", sobre.event_type, sobre.event_id, msg.partition, msg.offset)
 
 
+def _sin_nul(s: str) -> str:
+    # Postgres no admite el carácter \x00 dentro de un texto (SQLSTATE 22021).
+    # Se guarda escrito, como las cuatro letras \x00, para que se vea que venía.
+    return s.replace("\x00", "\\x00")
+
+
+def _event_id_de(texto: str) -> str | None:
+    """El event_id si el mensaje lo trae y es un UUID de verdad; si no, None."""
+    try:
+        return str(uuid.UUID(json.loads(texto)["event_id"]))
+    except Exception:
+        # No es JSON, no es un objeto, no trae event_id, o no es un UUID
+        # ("no-es-uuid" rompía el CAST de abajo y atascaba la DLQ misma).
+        return None
+
+
 async def a_la_dlq(msg: ConsumerRecord, error: Exception) -> None:
     """Guarda el mensaje malo en eventos_fallidos, en una transacción NUEVA: la
-    del evento ya se deshizo al saltar la excepción."""
-    texto = msg.value.decode("utf-8", errors="replace")
-    try:
-        event_id = json.loads(texto).get("event_id")
-    except (json.JSONDecodeError, AttributeError):
-        event_id = None
+    del evento ya se deshizo al saltar la excepción.
+
+    Tiene que poder guardar CUALQUIER mensaje: si fallase con uno malo, ese
+    mensaje se reintentaría para siempre, que es justo el atasco que la DLQ
+    existe para evitar. Por eso ningún campo entra sin pasar por un arreglo."""
+    texto = _sin_nul((msg.value or b"").decode("utf-8", errors="replace"))
 
     async with Session() as session, session.begin():
         await session.execute(
@@ -97,17 +154,23 @@ async def a_la_dlq(msg: ConsumerRecord, error: Exception) -> None:
                 ON CONFLICT (topic, particion, "offset") DO NOTHING
             """),
             {
-                "event_id": event_id,
+                "event_id": _event_id_de(texto),
                 "topic": msg.topic,
                 "particion": msg.partition,
                 "offset": msg.offset,
-                "clave": msg.key.decode("utf-8", errors="replace") if msg.key else None,
+                "clave": _sin_nul(msg.key.decode("utf-8", errors="replace")) if msg.key else None,
                 "mensaje": texto,
-                "error": f"{type(error).__name__}: {error}"[:2000],
+                "error": _sin_nul(f"{type(error).__name__}: {error}")[:2000],
             },
         )
     log.warning("DLQ [p%d@%d] %s: %s", msg.partition, msg.offset,
                 type(error).__name__, " | ".join(str(error).splitlines()))
+
+
+# Un nombre propio para la espera, y no asyncio.sleep directamente: así los
+# tests la sustituyen sin tocar el asyncio.sleep de todo el proceso (que usan
+# también aiokafka y asyncpg por dentro).
+dormir = asyncio.sleep
 
 
 async def procesar_con_reintentos(msg: ConsumerRecord) -> None:
@@ -117,23 +180,29 @@ async def procesar_con_reintentos(msg: ConsumerRecord) -> None:
         try:
             try:
                 await procesar(msg)
-            except FALLOS_PERMANENTES as e:
+            except Exception as e:
+                if not es_permanente(e):
+                    raise           # al except de fuera: se reintenta
                 # El event_id de un mensaje malo NO queda en eventos_procesados
                 # (la transacción se deshizo), sólo en la DLQ.
                 await a_la_dlq(msg, e)
             return
         except Exception as e:
-            # PENDIENTE (opción B, 09/12, aplazada por Jabier): aquí van mezclados
-            # los pasajeros CONOCIDOS (OSError, OperationalError, InterfaceError:
+            # PENDIENTE (opción B, 09/12, aplazada por Jabier): aquí llegan
+            # mezclados los pasajeros CONOCIDOS (la base caída o la red:
             # reintentar sin límite) y los DESCONOCIDOS (un bug nuestro: no se
             # arregla esperando). B = desconocido → 5 intentos y DLQ.
+            # OJO al hacerla: una caída real de Postgres llega como DBAPIError
+            # con SQLSTATE 08003, no como OperationalError ni InterfaceError
+            # (medido el 11/12 con pg_terminate_backend). Separar por clase de
+            # excepción mandaría ventas buenas a la DLQ: hay que mirar el SQLSTATE.
             #
             # Pasajero: el mismo mensaje otra vez, esperando 1, 2, 4... hasta el
             # techo. Sin límite de intentos: rendirse sería perder la venta.
             # Si la DLQ falla (Postgres caído), también cae aquí y se reintenta.
             log.error("REINTENTO en %.0fs [p%d@%d] %s: %s",
                       espera, msg.partition, msg.offset, type(e).__name__, e)
-            await asyncio.sleep(espera)
+            await dormir(espera)
             espera = min(espera * 2, settings.reintento_espera_max_s)
 
 
