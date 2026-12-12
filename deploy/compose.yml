@@ -1,0 +1,22 @@
+# compose.yml — el worker en el VPS. El workflow lo copia aquí a cada despliegue,
+# así que lo que corre es siempre el que está en el repo. La configuración
+# (Kafka, grupo, base de datos) vive SÓLO en el .env del servidor, a mano.
+services:
+  worker:
+    image: ghcr.io/ko2javier/pharma-events-worker:${IMAGE_TAG}
+    env_file: .env
+    restart: unless-stopped
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    networks:
+      - default
+
+# La red donde ya viven el broker (kafka:9092) y Postgres (postgres:5432)
+networks:
+  default:
+    name: portfolio-backend_default
+    external: true

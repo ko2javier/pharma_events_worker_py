@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import uuid
 
 from aiokafka import AIOKafkaConsumer, ConsumerRecord, TopicPartition
@@ -206,7 +207,24 @@ async def procesar_con_reintentos(msg: ConsumerRecord) -> None:
             espera = min(espera * 2, settings.reintento_espera_max_s)
 
 
+def parar_con_sigterm() -> None:
+    """Hace que SIGTERM cancele la tarea principal, como Ctrl+C.
+
+    `docker stop` (y cada despliegue) manda SIGTERM. Sin esto Python muere en
+    seco: el finally de main() no corre, consumer.stop() no se llama y el grupo
+    no se despide; el broker tarda en darse cuenta y el siguiente arranque
+    espera a ese reparto. Cancelando la tarea, el finally sí corre. Los offsets
+    ya van confirmados a mano tras cada mensaje, así que no se pierde nada: un
+    mensaje a medias se rehace y la idempotencia lo ignora."""
+    try:
+        asyncio.get_running_loop().add_signal_handler(
+            signal.SIGTERM, asyncio.current_task().cancel)
+    except NotImplementedError:
+        pass  # Windows no lo soporta; allí sólo se usa en desarrollo (Ctrl+C)
+
+
 async def main() -> None:
+    parar_con_sigterm()
     consumer = AIOKafkaConsumer(
         settings.kafka_topic,
         bootstrap_servers=settings.kafka_bootstrap,
@@ -251,3 +269,5 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         log.info("Parado con Ctrl+C")
+    except asyncio.CancelledError:
+        log.info("Parado con SIGTERM")

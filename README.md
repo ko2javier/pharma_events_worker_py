@@ -2,7 +2,7 @@
 
 Kafka consumer for the sales and stock events of **KO2Pharma**, the pharmacy management app whose backend is [`pharma_back_py`](https://github.com/ko2javier/pharma_back_py). It reads business events from a single topic, `pharma.events`, and turns them into tables that can be queried: one row per sale line, and the latest known stock of each article.
 
-> **Status:** the worker runs locally against its own Kafka and PostgreSQL. `pharma_back_py` does not publish events yet; until then, `scripts/enviar_eventos.py` produces test events that follow the same contract.
+The worker consumes the events published by `pharma_back_py` through a transactional outbox. `scripts/enviar_eventos.py` produces test events that follow the same contract, for local runs.
 
 ## What it guarantees
 
@@ -39,6 +39,10 @@ python -m app.worker
 
 To see a crash before the offset commit, set `CAER_ANTES_DEL_ACK=1` before starting the worker, then start it again without that variable.
 
+## Deployment
+
+Every push to `main` runs the full pipeline: the tests (Testcontainers with real PostgreSQL and Kafka), then a Docker image pushed to `ghcr.io`, then a deploy to a VPS over SSH. The container joins the same Docker network as the Kafka broker and PostgreSQL, and waits until the worker logs that it is consuming before the deploy is marked as successful. Pull requests only run the tests. All configuration comes from environment variables in a file kept on the server, never in the repository. The compose file is in `deploy/compose.yml`.
+
 ## Layout
 
 ```
@@ -49,6 +53,8 @@ app/
   config.py        settings (environment variables / .env)
   database.py      async SQLAlchemy engine
 schema.sql         tables (loaded by PostgreSQL on first start)
+Dockerfile         the image built by CI
+deploy/compose.yml how it runs on the server
 scripts/           test event producer
 ```
 

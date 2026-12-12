@@ -1,13 +1,13 @@
 # ci.yml — los tests en cada push y en cada pull request
 #
-# SÓLO tests: este repo todavía no despliega (eso es la fase 4). Cuando
-# despliegue, este job pasará a ser el primero del workflow de despliegue,
-# igual que en pharma_back_py, y si sale rojo no se despliega.
+# Tres jobs encadenados: tests -> imagen a ghcr.io -> despliegue en el VPS.
+# En un pull request sólo corren los tests. Si los tests salen rojos, no se
+# construye ni se despliega nada (cada job usa "needs").
 #
 # Los runners de GitHub (ubuntu) traen Docker, así que Testcontainers levanta
 # aquí el mismo Postgres 18.7 y el mismo Kafka 3.7.0 que en tu PC.
 
-name: CI
+name: CI/CD
 
 on:
   push:
@@ -35,3 +35,98 @@ jobs:
 
       - name: Tests (Postgres + Kafka en Testcontainers)
         run: pytest -q
+
+  # Sólo en push a main y con los tests en verde: la imagen se etiqueta con el
+  # commit (para saber qué corre y poder volver atrás) y con latest.
+  build-and-push:
+    name: Imagen a ghcr.io
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # La caché gha necesita buildx: el driver docker simple no la exporta
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/ko2javier/pharma-events-worker:latest
+            ghcr.io/ko2javier/pharma-events-worker:${{ github.sha }}
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Copia el compose del repo al VPS, baja la imagen del commit y la arranca.
+  deploy:
+    name: Desplegar en el VPS
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    # Un despliegue a la vez; uno nuevo espera en vez de cancelar el que va a medias
+    concurrency:
+      group: deploy-pharma-events-worker
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      # El compose del repo es el que corre: nada escrito a mano en el servidor
+      # (salvo el .env, que lleva secretos y nunca está en el repo)
+      - name: Copiar el compose
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          source: deploy/compose.yml
+          target: /root/apps/pharma-events-worker
+          strip_components: 1
+      - name: Bajar la imagen y reiniciar
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Pasa las dos variables al script remoto (no se pegan en su texto)
+          envs: GHCR_USER,GHCR_TOKEN
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -e
+            cd ~/apps/pharma-events-worker
+            test -f .env || { echo "Falta ~/apps/pharma-events-worker/.env (se escribe a mano en el servidor)"; exit 1; }
+            export IMAGE_TAG=${{ github.sha }}
+            # Las imágenes son privadas. El login va a un DOCKER_CONFIG temporal con
+            # el token de ESTA ejecución, que se borra al salir: nada queda en el
+            # servidor y no se toca el login de otros repos.
+            export DOCKER_CONFIG="$(mktemp -d)"
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker compose -f compose.yml pull worker
+            docker compose -f compose.yml up -d worker
+
+            # Un worker no tiene puerto que consultar: se mira su log. Esta línea la
+            # escribe app/worker.py cuando ya se ha unido al grupo y empieza a leer.
+            for i in $(seq 1 15); do
+              if docker compose -f compose.yml logs worker 2>&1 | grep -q "Escuchando"; then
+                echo "Desplegado: el worker escucha Kafka con la imagen $IMAGE_TAG"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "El worker no empezó a escuchar en 30 s con la imagen $IMAGE_TAG"
+            docker compose -f compose.yml logs --tail 40 worker
+            exit 1
