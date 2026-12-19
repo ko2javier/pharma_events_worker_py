@@ -198,13 +198,13 @@ async def test_cancelar_una_venta_que_no_existe_va_a_la_dlq(engine):
 
 async def test_el_stock_se_sobrescribe_no_se_suma(engine):
     # Cantidades ABSOLUTAS (contrato): el último evento manda.
-    for antes, despues in [(40, 38), (38, 35)]:
+    for antes, despues, motivo in [(40, 38, "venta"), (38, 35, "venta"), (35, 54, "reposicion")]:
         await procesar_con_reintentos(mensaje(evento("stock.changed", {
             "codigo": "8470001234567", "cantidad_anterior": antes,
-            "cantidad_nueva": despues, "motivo": "venta",
+            "cantidad_nueva": despues, "motivo": motivo,
         })))
 
-    assert await filas(engine, "SELECT cantidad, ultimo_motivo FROM stock_actual") == [(35, "venta")]
+    assert await filas(engine, "SELECT cantidad, ultimo_motivo FROM stock_actual") == [(54, "reposicion")]
 
 
 async def test_un_evento_de_articulo_se_marca_sin_proyectar(engine):

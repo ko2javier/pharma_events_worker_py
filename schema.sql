@@ -63,6 +63,6 @@ CREATE INDEX idx_ventas_lineas_vendida_en ON ventas_lineas (vendida_en);
 CREATE TABLE stock_actual (
     codigo          VARCHAR(13) PRIMARY KEY,
     cantidad        INTEGER     NOT NULL,
-    ultimo_motivo   VARCHAR(20) NOT NULL,      -- venta / cancelacion / ajuste
+    ultimo_motivo   VARCHAR(20) NOT NULL,      -- venta / cancelacion / ajuste / reposicion
     actualizado_en  TIMESTAMPTZ NOT NULL
 );

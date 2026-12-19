@@ -67,4 +67,4 @@ class StockCambiado(BaseModel):
     codigo: str = Field(max_length=13)
     cantidad_anterior: int
     cantidad_nueva: int = Field(ge=0)
-    motivo: Literal["venta", "cancelacion", "ajuste"]
+    motivo: Literal["venta", "cancelacion", "ajuste", "reposicion"]
